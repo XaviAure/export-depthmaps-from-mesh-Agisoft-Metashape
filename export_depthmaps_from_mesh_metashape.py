@@ -17,7 +17,8 @@ import os
 import time
 import tempfile
 import json
-from scipy.ndimage import binary_erosion, binary_fill_holes, convolve, gaussian_filter
+from scipy.ndimage import (binary_erosion, binary_fill_holes, convolve, gaussian_filter,
+                           label, find_objects)
 from scipy.interpolate import griddata
 
 # ============================================================================
@@ -29,6 +30,9 @@ if not output_folder:
     raise RuntimeError("No output folder selected. Aborting.")
 
 MAX_INPAINTING_ITERATIONS = 8  # Quality default for filling interior holes
+# Each hole is interpolated from a window around it: its bounding box plus this
+# many pixels on every side.
+HOLE_WINDOW_MARGIN = 16
 FILL_VALUE = 65535
 # Use full range to avoid trimming true geometric extremes.
 PERCENTILE_LOW = 0.0
@@ -264,36 +268,54 @@ def advanced_inpainting_with_mask(depth_map, object_mask, fill_value=FILL_VALUE,
     return filled_map
 
 
-def distance_weighted_interpolation_masked(depth_map, object_mask, fill_value):
-    """Fill gaps by estimating values from surrounding valid pixels."""
+def distance_weighted_interpolation_masked(depth_map, object_mask, fill_value,
+                                          margin=HOLE_WINDOW_MARGIN):
+    """Fill gaps by estimating values from surrounding valid pixels.
+
+    Each connected hole is filled from a window around it (its bounding box
+    plus `margin` pixels), not from the whole frame. Interpolating from every
+    valid pixel meant building a nearest-neighbour tree and a Delaunay
+    triangulation of ~42 million points per camera: about an hour and 50-80 GB
+    of RAM even when only a handful of pixels were missing. An interior hole's
+    nearest and linear estimates depend only on the valid pixels around it, so
+    the window gives the same values. Only the original valid pixels are used
+    as donors, as before; filled holes never feed other holes.
+    """
     # Valid pixels are non-fill AND within object mask
     valid_mask = (depth_map != fill_value) & object_mask
     invalid_mask = (depth_map == fill_value) & object_mask  # Only fill holes IN object
-    
+
     if not np.any(valid_mask) or not np.any(invalid_mask):
         return depth_map
-    
-    y_coords, x_coords = np.mgrid[0:depth_map.shape[0], 0:depth_map.shape[1]]
-    valid_coords = np.column_stack((y_coords[valid_mask], x_coords[valid_mask]))
-    valid_values = depth_map[valid_mask]
-    invalid_coords = np.column_stack((y_coords[invalid_mask], x_coords[invalid_mask]))
-    
-    try:
-        # Nearest neighbor fill
-        interpolated = griddata(valid_coords, valid_values, invalid_coords, method='nearest')
-        depth_map[invalid_mask] = interpolated
-        
-        # Linear interpolation for smoothness
-        interpolated_linear = griddata(valid_coords, valid_values, invalid_coords, method='linear')
-        linear_valid = ~np.isnan(interpolated_linear)
-        
-        if np.any(linear_valid):
-            invalid_y, invalid_x = invalid_coords[:, 0], invalid_coords[:, 1]
-            depth_map[invalid_y[linear_valid], invalid_x[linear_valid]] = interpolated_linear[linear_valid]
-    
-    except Exception as e:
-        print(f"    Warning: Interpolation failed: {e}")
-    
+
+    labels, n_holes = label(invalid_mask, structure=np.ones((3, 3), dtype=bool))
+    height, width = depth_map.shape
+    for hole_id, bbox in enumerate(find_objects(labels), start=1):
+        if bbox is None:
+            continue
+        y0 = max(bbox[0].start - margin, 0)
+        y1 = min(bbox[0].stop + margin, height)
+        x0 = max(bbox[1].start - margin, 0)
+        x1 = min(bbox[1].stop + margin, width)
+        window = depth_map[y0:y1, x0:x1]          # view: writes go to depth_map
+        donors = valid_mask[y0:y1, x0:x1]
+        if not np.any(donors):
+            continue                              # left for stage 2
+        hole_y, hole_x = np.nonzero(labels[y0:y1, x0:x1] == hole_id)
+        donor_y, donor_x = np.nonzero(donors)
+        donor_values = window[donors]
+        try:
+            # Nearest neighbour fill
+            window[hole_y, hole_x] = griddata((donor_y, donor_x), donor_values,
+                                              (hole_y, hole_x), method='nearest')
+            # Linear interpolation for smoothness
+            linear = griddata((donor_y, donor_x), donor_values,
+                              (hole_y, hole_x), method='linear')
+            ok = ~np.isnan(linear)
+            window[hole_y[ok], hole_x[ok]] = linear[ok]
+        except Exception as e:
+            print(f"    Warning: Interpolation failed for hole {hole_id}/{n_holes}: {e}")
+
     return depth_map
 
 
@@ -412,7 +434,10 @@ for i, camera in enumerate(valid_cameras):
         valid_depths = depth_channel[depth_channel > 0]
         
         if len(valid_depths) > 0:
-            all_valid_depths.extend(valid_depths)
+            # Keep one float32 array per camera. list.extend() turned every
+            # pixel into a Python object: ~1e9 objects (~40 GB) for 30
+            # 61 MP cameras, and minutes of looping inside Metashape.
+            all_valid_depths.append(np.asarray(valid_depths, dtype=np.float32).ravel())
             print(f"  Range: {np.min(valid_depths):.3f}m - {np.max(valid_depths):.3f}m\n")
     
     except Exception as e:
@@ -420,7 +445,7 @@ for i, camera in enumerate(valid_cameras):
         continue
 
 if all_valid_depths:
-    all_valid_depths = np.array(all_valid_depths)
+    all_valid_depths = np.concatenate(all_valid_depths)
     print("\nFiltering outliers from global depth range...")
     filtered_depths = filter_outliers_for_global_range(all_valid_depths)
     
